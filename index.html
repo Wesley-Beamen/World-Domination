@@ -1,99 +1,446 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <title>Open World Map</title>
-  <style>
-    body {
-      margin: 0;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      height: 100vh;
-      background: #1e1e1e;
-      color: #fff;
-      font-family: sans-serif;
-    }
-    canvas {
-      border: 2px solid #fff;
-      background: rgb(120, 180, 100);
-    }
-  </style>
-</head>
-<body>
-  <div id="status">Connecting...</div>
-  <canvas id="game" width="800" height="600"></canvas>
+import org.java_websocket.WebSocket;
+import org.java_websocket.handshake.ClientHandshake;
+import org.java_websocket.server.WebSocketServer;
 
-  <script>
-    // Change this to wss://your-hosted-server-url once deployed
-    const SERVER_URL = "ws://localhost:8080";
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.*;
+import java.net.InetSocketAddress;
+import java.util.*;
+import java.util.concurrent.*;
 
-    const canvas = document.getElementById("game");
-    const ctx = canvas.getContext("2d");
-    const statusText = document.getElementById("status");
+public class GameServer extends WebSocketServer {
+    private static final int PORT = 8080;
+    private static final String MAP_FILE = "world.png";
+    private static final String SAVE_FILE = "savegame.dat";
 
-    const players = {};
-    let myId = null;
-    let myX = 200;
-    let myY = 200;
+    // Fixed map grid dimensions (scales world.png to match your HTML canvas)
+    private static final int MAP_W = 1000;
+    private static final int MAP_H = 500;
+    private static final int CLAIM_RADIUS = 12; // Radius in pixels claimed per click
 
-    const socket = new WebSocket(SERVER_URL);
+    private final boolean[][] landMask = new boolean[MAP_W][MAP_H];
+    private final Map<WebSocket, String> socketToId = new ConcurrentHashMap<>();
+    private final GameState state;
+    private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1);
 
-    socket.onopen = () => {
-      statusText.textContent = "Connected! Move with WASD or Arrow Keys.";
-    };
-
-    socket.onmessage = (event) => {
-      const parts = event.data.trim().split(" ");
-      if (parts[0] === "ID") {
-        myId = parts[1];
-      } else if (parts[0] === "MOVE") {
-        const id = parts[1];
-        const x = parseInt(parts[2], 10);
-        const y = parseInt(parts[3], 10);
-        players[id] = { x, y };
-      } else if (parts[0] === "LEAVE") {
-        delete players[parts[1]];
-      }
-    };
-
-    socket.onclose = () => {
-      statusText.textContent = "Disconnected from server.";
-    };
-
-    window.addEventListener("keydown", (e) => {
-      const speed = 6;
-      let moved = false;
-
-      if (e.key === "w" || e.key === "W" || e.key === "ArrowUp") { myY -= speed; moved = true; }
-      if (e.key === "s" || e.key === "S" || e.key === "ArrowDown") { myY += speed; moved = true; }
-      if (e.key === "a" || e.key === "A" || e.key === "ArrowLeft") { myX -= speed; moved = true; }
-      if (e.key === "d" || e.key === "D" || e.key === "ArrowRight") { myX += speed; moved = true; }
-
-      if (moved && socket.readyState === WebSocket.OPEN) {
-        socket.send(`MOVE ${myX} ${myY}`);
-      }
-    });
-
-    function draw() {
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-      for (const [id, p] of Object.entries(players)) {
-        ctx.fillStyle = id === myId ? "blue" : "red";
-        ctx.beginPath();
-        ctx.arc(p.x + 12, p.y + 12, 12, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.fillStyle = "white";
-        ctx.font = "12px sans-serif";
-        ctx.fillText(id, p.x - 5, p.y - 5);
-      }
-
-      requestAnimationFrame(draw);
+    // ---------------------------------------------------------
+    // 1. SAVEABLE DATA CLASSES (Serializable -> savegame.dat)
+    // ---------------------------------------------------------
+    public static class GameState implements Serializable {
+        private static final long serialVersionUID = 1L;
+        int nextPlayerNum = 1;
+        Map<String, PlayerData> players = new ConcurrentHashMap<>();
+        // Key = "x,y" center of claimed region or building
+        Map<String, TerritoryPoint> claimedPoints = new ConcurrentHashMap<>();
+        Map<String, Building> buildings = new ConcurrentHashMap<>();
+        Map<String, Unit> units = new ConcurrentHashMap<>();
     }
 
-    draw();
-  </script>
-</body>
-</html>
+    public static class PlayerData implements Serializable {
+        private static final long serialVersionUID = 1L;
+        String id;
+        String color;
+        int gold = 200;
+        int landCount = 0;
+        Set<String> allies = ConcurrentHashMap.newKeySet();
+        Set<String> atWarWith = ConcurrentHashMap.newKeySet();
+
+        PlayerData(String id, String color) {
+            this.id = id;
+            this.color = color;
+        }
+    }
+
+    public static class TerritoryPoint implements Serializable {
+        private static final long serialVersionUID = 1L;
+        int x, y;
+        String ownerId;
+
+        TerritoryPoint(int x, int y, String ownerId) {
+            this.x = x;
+            this.y = y;
+            this.ownerId = ownerId;
+        }
+    }
+
+    public static class Building implements Serializable {
+        private static final long serialVersionUID = 1L;
+        String id;
+        String type; // "CITY" or "PORT"
+        String ownerId;
+        int x, y;
+
+        Building(String id, String type, String ownerId, int x, int y) {
+            this.id = id;
+            this.type = type;
+            this.ownerId = ownerId;
+            this.x = x;
+            this.y = y;
+        }
+    }
+
+    public static class Unit implements Serializable {
+        private static final long serialVersionUID = 1L;
+        String id;
+        String type; // "ARMY" or "NAVY"
+        String ownerId;
+        int x, y;
+        int strength;
+
+        Unit(String id, String type, String ownerId, int x, int y, int strength) {
+            this.id = id;
+            this.type = type;
+            this.ownerId = ownerId;
+            this.x = x;
+            this.y = y;
+            this.strength = strength;
+        }
+    }
+
+    // ---------------------------------------------------------
+    // 2. CONSTRUCTOR: LOAD MAP & SAVE FILE
+    // ---------------------------------------------------------
+    public GameServer(int port) {
+        super(new InetSocketAddress(port));
+        loadWorldMap(MAP_FILE);
+        this.state = loadGameState();
+    }
+
+    private void loadWorldMap(String path) {
+        try {
+            File file = new File(path);
+            if (!file.exists()) {
+                System.err.println("WARNING: " + path + " not found! Place it in your project root folder.");
+                return;
+            }
+            BufferedImage raw = ImageIO.read(file);
+            for (int x = 0; x < MAP_W; x++) {
+                for (int y = 0; y < MAP_H; y++) {
+                    int srcX = Math.min(raw.getWidth() - 1, (int) ((double) x / MAP_W * raw.getWidth()));
+                    int srcY = Math.min(raw.getHeight() - 1, (int) ((double) y / MAP_H * raw.getHeight()));
+                    int rgb = raw.getRGB(srcX, srcY);
+                    int alpha = (rgb >> 24) & 0xFF;
+                    int r = (rgb >> 16) & 0xFF;
+                    int g = (rgb >> 8) & 0xFF;
+                    int b = rgb & 0xFF;
+                    // Black land / white (or transparent) water
+                    landMask[x][y] = (alpha > 128) && (r < 100 && g < 100 && b < 100);
+                }
+            }
+            System.out.println("Loaded world map (" + MAP_W + "x" + MAP_H + ") from " + path);
+        } catch (IOException e) {
+            System.err.println("Failed to load map: " + e.getMessage());
+        }
+    }
+
+    private boolean isLand(int x, int y) {
+        if (x < 0 || x >= MAP_W || y < 0 || y >= MAP_H) return false;
+        return landMask[x][y];
+    }
+
+    private boolean isCoastal(int x, int y) {
+        if (!isLand(x, y)) return false;
+        return !isLand(x + 4, y) || !isLand(x - 4, y) ||
+               !isLand(x, y + 4) || !isLand(x, y - 4);
+    }
+
+    private GameState loadGameState() {
+        File file = new File(SAVE_FILE);
+        if (!file.exists()) {
+            System.out.println("No save file found. Starting a fresh world.");
+            return new GameState();
+        }
+        try (ObjectInputStream ois = new ObjectInputStream(new FileInputStream(file))) {
+            GameState loaded = (GameState) ois.readObject();
+            System.out.println("Loaded saved game with " + loaded.players.size() + " players and "
+                    + loaded.claimedPoints.size() + " territories.");
+            return loaded;
+        } catch (Exception e) {
+            System.err.println("Could not load save file, starting fresh: " + e.getMessage());
+            return new GameState();
+        }
+    }
+
+    private synchronized void saveGameState() {
+        try (ObjectOutputStream oos = new ObjectOutputStream(new FileOutputStream(SAVE_FILE))) {
+            oos.writeObject(state);
+            System.out.println("[AUTO-SAVE] World saved to " + SAVE_FILE);
+        } catch (IOException e) {
+            System.err.println("Failed to save game: " + e.getMessage());
+        }
+    }
+
+    // ---------------------------------------------------------
+    // 3. WEBSOCKET EVENTS
+    // ---------------------------------------------------------
+    @Override
+    public void onStart() {
+        System.out.println("World Domination server running on port " + getPort());
+
+        // Economy tick every 5 seconds: earn gold from land + cities
+        scheduler.scheduleAtFixedRate(() -> {
+            for (PlayerData p : state.players.values()) {
+                long cities = state.buildings.values().stream()
+                        .filter(b -> b.ownerId.equals(p.id) && b.type.equals("CITY")).count();
+                int income = 5 + (p.landCount / 2) + (int) (cities * 15);
+                p.gold += income;
+            }
+            broadcastStats();
+        }, 5, 5, TimeUnit.SECONDS);
+
+        // Auto-save every 30 seconds
+        scheduler.scheduleAtFixedRate(this::saveGameState, 30, 30, TimeUnit.SECONDS);
+    }
+
+    @Override
+    public void onOpen(WebSocket conn, ClientHandshake handshake) {
+        String[] colors = {"#e63946", "#2a9d8f", "#e9c46a", "#8338ec", "#ff6b6b", "#457b9d"};
+        int num = state.nextPlayerNum++;
+        String playerId = "Player" + num;
+        String color = colors[(num - 1) % colors.length];
+
+        PlayerData player = new PlayerData(playerId, color);
+        state.players.put(playerId, player);
+        socketToId.put(conn, playerId);
+
+        System.out.println(playerId + " joined (" + color + ").");
+        conn.send("ID " + playerId + " " + color);
+
+        // Send existing world state to the newly connected browser
+        sendFullSync(conn);
+        broadcastStats();
+    }
+
+    @Override
+    public void onMessage(WebSocket conn, String message) {
+        String playerId = socketToId.get(conn);
+        if (playerId == null) return;
+        PlayerData player = state.players.get(playerId);
+        if (player == null) return;
+
+        String[] parts = message.trim().split(" ");
+        String cmd = parts[0].toUpperCase();
+
+        switch (cmd) {
+            case "CLAIM":
+                // CLAIM x y
+                if (parts.length == 3) {
+                    handleClaim(conn, player, parseInt(parts[1]), parseInt(parts[2]));
+                }
+                break;
+
+            case "BUILD_CITY":
+                // BUILD_CITY x y (cost 100 gold, must be on land)
+                if (parts.length == 3) {
+                    handleBuild(conn, player, "CITY", parseInt(parts[1]), parseInt(parts[2]), 100);
+                }
+                break;
+
+            case "BUILD_PORT":
+                // BUILD_PORT x y (cost 120 gold, must be coastal)
+                if (parts.length == 3) {
+                    handleBuild(conn, player, "PORT", parseInt(parts[1]), parseInt(parts[2]), 120);
+                }
+                break;
+
+            case "SPAWN_ARMY":
+                // SPAWN_ARMY x y (cost 40 gold, must be on land)
+                if (parts.length == 3) {
+                    handleSpawnUnit(conn, player, "ARMY", parseInt(parts[1]), parseInt(parts[2]), 40, 20);
+                }
+                break;
+
+            case "SPAWN_NAVY":
+                // SPAWN_NAVY x y (cost 60 gold, must be on water)
+                if (parts.length == 3) {
+                    handleSpawnUnit(conn, player, "NAVY", parseInt(parts[1]), parseInt(parts[2]), 60, 30);
+                }
+                break;
+
+            case "MOVE_UNIT":
+                // MOVE_UNIT unitId newX newY
+                if (parts.length == 4) {
+                    handleMoveUnit(conn, player, parts[1], parseInt(parts[2]), parseInt(parts[3]));
+                }
+                break;
+
+            case "ALLY":
+                if (parts.length == 2) handleDiplomacy(player, parts[1], true);
+                break;
+
+            case "WAR":
+                if (parts.length == 2) handleDiplomacy(player, parts[1], false);
+                break;
+
+            case "SAVE":
+                saveGameState();
+                conn.send("NOTICE Game saved!");
+                break;
+        }
+    }
+
+    @Override
+    public void onClose(WebSocket conn, int code, String reason, boolean remote) {
+        String playerId = socketToId.remove(conn);
+        if (playerId != null) {
+            System.out.println(playerId + " disconnected.");
+            saveGameState();
+        }
+    }
+
+    @Override
+    public void onError(WebSocket conn, Exception ex) {
+        ex.printStackTrace();
+    }
+
+    // ---------------------------------------------------------
+    // 4. GAMEPLAY ACTIONS
+    // ---------------------------------------------------------
+    private void handleClaim(WebSocket conn, PlayerData player, int x, int y) {
+        if (!isLand(x, y)) {
+            conn.send("NOTICE You can only claim land!");
+            return;
+        }
+        String key = (x / 10) + "," + (y / 10); // Snap to a neat grid so points don't spam
+        TerritoryPoint existing = state.claimedPoints.get(key);
+
+        if (existing != null && !existing.ownerId.equals(player.id)) {
+            if (!player.atWarWith.contains(existing.ownerId)) {
+                conn.send("NOTICE Declare WAR on " + existing.ownerId + " to capture their land!");
+                return;
+            }
+            PlayerData oldOwner = state.players.get(existing.ownerId);
+            if (oldOwner != null) oldOwner.landCount = Math.max(0, oldOwner.landCount - 1);
+        }
+
+        if (existing == null || !existing.ownerId.equals(player.id)) {
+            state.claimedPoints.put(key, new TerritoryPoint(x, y, player.id));
+            player.landCount++;
+            broadcast("LAND " + x + " " + y + " " + CLAIM_RADIUS + " " + player.id + " " + player.color);
+            broadcastStats();
+        }
+    }
+
+    private void handleBuild(WebSocket conn, PlayerData player, String type, int x, int y, int cost) {
+        if (player.gold < cost) {
+            conn.send("NOTICE Need " + cost + " gold to build a " + type + ".");
+            return;
+        }
+        if (type.equals("CITY") && !isLand(x, y)) {
+            conn.send("NOTICE Cities must be built on land!");
+            return;
+        }
+        if (type.equals("PORT") && !isCoastal(x, y)) {
+            conn.send("NOTICE Ports must be built on a coastline (land touching water)!");
+            return;
+        }
+        player.gold -= cost;
+        String id = type + "_" + UUID.randomUUID().toString().substring(0, 6);
+        state.buildings.put(id, new Building(id, type, player.id, x, y));
+        broadcast("BUILDING " + id + " " + type + " " + x + " " + y + " " + player.id + " " + player.color);
+        broadcastStats();
+    }
+
+    private void handleSpawnUnit(WebSocket conn, PlayerData player, String type, int x, int y, int cost, int strength) {
+        if (player.gold < cost) {
+            conn.send("NOTICE Need " + cost + " gold to recruit a " + type + ".");
+            return;
+        }
+        if (type.equals("ARMY") && !isLand(x, y)) {
+            conn.send("NOTICE Armies can only be placed on land!");
+            return;
+        }
+        if (type.equals("NAVY") && isLand(x, y)) {
+            conn.send("NOTICE Navies can only be placed on water!");
+            return;
+        }
+        player.gold -= cost;
+        String id = type + "_" + UUID.randomUUID().toString().substring(0, 6);
+        Unit u = new Unit(id, type, player.id, x, y, strength);
+        state.units.put(id, u);
+        broadcast("UNIT " + u.id + " " + u.type + " " + u.x + " " + u.y + " " + u.strength + " " + player.id + " " + player.color);
+        broadcastStats();
+    }
+
+    private void handleMoveUnit(WebSocket conn, PlayerData player, String unitId, int nx, int ny) {
+        Unit u = state.units.get(unitId);
+        if (u == null || !u.ownerId.equals(player.id)) return;
+
+        if (u.type.equals("ARMY") && !isLand(nx, ny)) {
+            conn.send("NOTICE Armies cannot walk on water!");
+            return;
+        }
+        if (u.type.equals("NAVY") && isLand(nx, ny)) {
+            conn.send("NOTICE Navies cannot sail on land!");
+            return;
+        }
+        u.x = nx;
+        u.y = ny;
+        broadcast("UNIT " + u.id + " " + u.type + " " + u.x + " " + u.y + " " + u.strength + " " + player.id + " " + player.color);
+    }
+
+    private void handleDiplomacy(PlayerData player, String targetId, boolean isAlly) {
+        if (!state.players.containsKey(targetId) || targetId.equals(player.id)) return;
+        PlayerData target = state.players.get(targetId);
+
+        if (isAlly) {
+            player.atWarWith.remove(targetId);
+            target.atWarWith.remove(player.id);
+            player.allies.add(targetId);
+            target.allies.add(player.id);
+            broadcast("NOTICE " + player.id + " and " + targetId + " are now ALLIES!");
+        } else {
+            player.allies.remove(targetId);
+            target.allies.remove(player.id);
+            player.atWarWith.add(targetId);
+            target.atWarWith.add(player.id);
+            broadcast("NOTICE " + player.id + " declared WAR on " + targetId + "!");
+        }
+        broadcastStats();
+    }
+
+    // ---------------------------------------------------------
+    // 5. NETWORK SYNC HELPERS
+    // ---------------------------------------------------------
+    private void sendFullSync(WebSocket conn) {
+        for (TerritoryPoint tp : state.claimedPoints.values()) {
+            PlayerData owner = state.players.get(tp.ownerId);
+            if (owner != null) {
+                conn.send("LAND " + tp.x + " " + tp.y + " " + CLAIM_RADIUS + " " + owner.id + " " + owner.color);
+            }
+        }
+        for (Building b : state.buildings.values()) {
+            PlayerData owner = state.players.get(b.ownerId);
+            if (owner != null) {
+                conn.send("BUILDING " + b.id + " " + b.type + " " + b.x + " " + b.y + " " + owner.id + " " + owner.color);
+            }
+        }
+        for (Unit u : state.units.values()) {
+            PlayerData owner = state.players.get(u.ownerId);
+            if (owner != null) {
+                conn.send("UNIT " + u.id + " " + u.type + " " + u.x + " " + u.y + " " + u.strength + " " + owner.id + " " + owner.color);
+            }
+        }
+    }
+
+    private void broadcastStats() {
+        StringBuilder sb = new StringBuilder("STATS");
+        for (PlayerData p : state.players.values()) {
+            sb.append(" ").append(p.id).append(":").append(p.gold).append(":").append(p.landCount).append(":").append(p.color);
+        }
+        broadcast(sb.toString());
+    }
+
+    private int parseInt(String s) {
+        try {
+            return Integer.parseInt(s);
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    public static void main(String[] args) {
+        new GameServer(PORT).start();
+    }
+}
